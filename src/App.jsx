@@ -52,11 +52,11 @@ const EXTRAS_PRENDAS = [
 ]
 
 const DEFAULT_USERS = [
-  { username:'compras', password:'peniarol1891', role:'admin', displayName:'Compras Peñarol', status:'aprobado' },
-  { username:'iabella@capenarol.com.uy', password:'Temporal2026', role:'receptor', displayName:'Ignacio Abella Goday', status:'aprobado' },
-  { username:'jfalero@capenarol.com.uy', password:'Temporal2026', role:'receptor', displayName:'Joaquín Falero', status:'aprobado' },
-  { username:'rferrari@capenarol.com.uy', password:'Temporal2026', role:'receptor', displayName:'Rodrigo Ferrari', status:'aprobado' },
-  { username:'clauria@capenarol.com.uy', password:'Temporal2026', role:'receptor', displayName:'Camilo Lauria', status:'aprobado' },
+  { username:'compras', role:'admin', displayName:'Compras Peñarol', status:'aprobado' },
+  { username:'iabella@capenarol.com.uy', role:'receptor', displayName:'Ignacio Abella Goday', status:'aprobado' },
+  { username:'jfalero@capenarol.com.uy', role:'receptor', displayName:'Joaquín Falero', status:'aprobado' },
+  { username:'rferrari@capenarol.com.uy', role:'receptor', displayName:'Rodrigo Ferrari', status:'aprobado' },
+  { username:'clauria@capenarol.com.uy', role:'receptor', displayName:'Camilo Lauria', status:'aprobado' },
 ]
 const EMPTY_DB = { articles:[], deliveries:[], movimientos:[], nextId:1, nextDel:1, nextMov:1, nextRep:1, users: DEFAULT_USERS, camisetasUtileria:[], reposiciones:[], plantel:[], repoAlertas:[], descExtras:[] }
 const COMPETICIONES = ['CAMPEONATO URUGUAYO','CONMEBOL','COPA LIBERTADORES FEMENINA','COPA LIBERTADORES FÚTBOL SALA','COPA INTERCONTINENTAL SUB 20']
@@ -381,6 +381,17 @@ export default function App() {
   // mover form
   const [mv, setMv] = useState({ qtys:{}, estante:'1', altura:'A' })
 
+  // Validar sesión de Supabase Auth al iniciar. Si no hay sesión activa en el servidor,
+  // limpiar el SESSION_KEY de localStorage para forzar re-login.
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data: { session: authSession } }) => {
+      if (!authSession && localStorage.getItem(SESSION_KEY)) {
+        localStorage.removeItem(SESSION_KEY)
+        setSession(null)
+      }
+    })
+  }, [])
+
   // Keep dbRef current so visibilitychange flush always sees latest state
   // Also backup to localStorage so unsaved changes survive a tab close while Supabase is down
   useEffect(() => {
@@ -536,12 +547,16 @@ export default function App() {
     supabase.from('deposito_state').upsert({ id: 2, deliveries: merged })
       .then(({ error }) => { if (error) { console.error('Error guardando usuarios:', error.message); showToast('⚠ Error al guardar usuarios. Verificá la conexión.') } })
   }
-  const doLogin = () => {
-    const found = db.users.find(u => u.username.toLowerCase() === loginForm.user.toLowerCase() && u.password === loginForm.pass)
-    if(!found) { setLoginForm(p => ({...p, err:'Usuario o contraseña incorrectos.'})); return }
-    if(found.status === 'pendiente') { setLoginForm(p => ({...p, err:'Tu cuenta está pendiente de aprobación por el administrador.'})); return }
+  const doLogin = async () => {
+    const usernameInput = loginForm.user.trim().toLowerCase()
+    const email = usernameInput === 'compras' ? 'compras@deposito.internal' : usernameInput
+    if (!email.includes('@')) { setLoginForm(p => ({...p, err:'Usuario o contraseña incorrectos.'})); return }
+    const { error: authError } = await supabase.auth.signInWithPassword({ email, password: loginForm.pass })
+    if (authError) { setLoginForm(p => ({...p, err:'Usuario o contraseña incorrectos.'})); return }
+    const found = db.users.find(u => u.username.toLowerCase() === usernameInput)
+    if (!found) { await supabase.auth.signOut(); setLoginForm(p => ({...p, err:'Usuario o contraseña incorrectos.'})); return }
+    if (found.status === 'pendiente') { await supabase.auth.signOut(); setLoginForm(p => ({...p, err:'Tu cuenta está pendiente de aprobación por el administrador.'})); return }
     localStorage.setItem(SESSION_KEY, found.username); setSession(found.username); setLoginForm({user:'',pass:'',err:''})
-    // Si el usuario no está en Supabase (solo en localStorage), lo agrega para que sea visible en el panel
     supabase.from('deposito_state').select('deliveries').eq('id', 2).single().then(({ data }) => {
       const remote = data?.deliveries || []
       if (!remote.find(u => u.username === found.username)) saveUsers(db.users)
@@ -559,7 +574,8 @@ export default function App() {
     if(pass !== pass2) { setRegForm(p=>({...p,err:'Las contraseñas no coinciden.'})); return }
     const username = email.trim().toLowerCase()
     if(db.users.find(u => u.username.toLowerCase() === username)) { setRegForm(p=>({...p,err:'Ya existe una cuenta con ese correo.'})); return }
-    const newUser = { username, password:pass, role:'receptor', displayName:displayName.trim(), email:username, telefono:telefono.trim(), cargo, categoria, division, status:'aprobado' }
+    const newUser = { username, role:'receptor', displayName:displayName.trim(), email:username, telefono:telefono.trim(), cargo, categoria, division, status:'aprobado' }
+    supabase.auth.signUp({ email: username, password: pass }).catch(() => {})
     saveUsers([...db.users, newUser])
     fetch('/api/notify-registro', { method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ displayName:displayName.trim(), email:username, telefono:telefono.trim(), cargo, categoria, division })
@@ -567,7 +583,7 @@ export default function App() {
     setLoginView('registered')
     setRegForm({ displayName:'', email:'', telefono:'', cargo:'', categoria:'', division:'', pass:'', pass2:'', err:'' })
   }
-  const doLogout = () => { localStorage.removeItem(SESSION_KEY); setSession(null) }
+  const doLogout = () => { supabase.auth.signOut(); localStorage.removeItem(SESSION_KEY); setSession(null) }
   const doForgotStep1 = () => {
     const email = forgotForm.email.trim().toLowerCase()
     if(!email) { setForgotForm(p=>({...p,err:'Ingresá tu correo.'})); return }
@@ -583,13 +599,16 @@ export default function App() {
     setLoginView('login')
     setLoginForm(p=>({...p,err:''}))
   }
-  const doChangePass = () => {
+  const doChangePass = async () => {
     const { current, newPass, newPass2 } = changePassForm
-    const me = db.users.find(u => u.username === session)
-    if(!me || me.password !== current) { setChangePassForm(p=>({...p,err:'La contraseña actual es incorrecta.'})); return }
     if(!newPass || newPass.length < 6) { setChangePassForm(p=>({...p,err:'La nueva contraseña debe tener al menos 6 caracteres.'})); return }
     if(newPass !== newPass2) { setChangePassForm(p=>({...p,err:'Las contraseñas no coinciden.'})); return }
-    saveUsers(db.users.map(u => u.username===session ? {...u,password:newPass} : u))
+    const email = session === 'compras' ? 'compras@deposito.internal' : session
+    const { error: reAuthError } = await supabase.auth.signInWithPassword({ email, password: current })
+    if (reAuthError) { setChangePassForm(p=>({...p,err:'La contraseña actual es incorrecta.'})); return }
+    const { error: updateError } = await supabase.auth.updateUser({ password: newPass })
+    if (updateError) { setChangePassForm(p=>({...p,err:'Error al actualizar. Intentá de nuevo.'})); return }
+    saveUsers(db.users.map(u => u.username===session ? {...u, password:newPass} : u))
     setChangePassForm({ current:'', newPass:'', newPass2:'', err:'' })
     closeModal()
     showToast('Contraseña actualizada correctamente.')
