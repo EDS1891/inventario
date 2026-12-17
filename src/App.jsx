@@ -81,26 +81,72 @@ const CB_BACKOFF_MS = 5 * 60 * 1000
 const CACHE_KEY = 'penarol_inv_cache'
 let realtimeChannel = null
 function getCache() { try { return JSON.parse(localStorage.getItem(CACHE_KEY)) } catch { return null } }
-function setCache(ts, data) { try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ts, data })) } catch {} }
+// sig identifica la versión exacta del servidor de la que salió la copia
+function setCache(ts, sig, data) {
+  try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ts, sig, data })) }
+  catch { try { localStorage.removeItem(CACHE_KEY) } catch {} }
+}
+
+// Versión actual en el servidor (consulta mínima: solo fechas). null si no hay conexión.
+async function getRemoteVersion() {
+  try {
+    const { data, error } = await supabase.from('deposito_state').select('id,updated_at').in('id', [1, 3, 4])
+    if (error || !data?.length) return null
+    const ms = id => { const u = data.find(r => r.id === id)?.updated_at; return u ? new Date(u).getTime() : 0 }
+    return { ts: Math.max(ms(1), ms(3), ms(4)), sig: [ms(1), ms(3), ms(4)].join('|'), row1: ms(1), row4: ms(4) }
+  } catch { return null }
+}
+
+function buildUsers(usersRow) {
+  let users = (usersRow?.deliveries?.length > 0 && usersRow.deliveries[0]?.username)
+    ? usersRow.deliveries
+    : null
+  if (!users) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(USERS_KEY)) || []
+      users = raw.length > 0
+        ? raw.map(u => ({ displayName: u.username, ...u, role: u.role || 'admin' }))
+        : [...DEFAULT_USERS]
+    } catch { users = [...DEFAULT_USERS] }
+  }
+  // Eliminar usuario legacy con email como username
+  users = users.filter(u => u.username !== 'compras@capenarol.com.uy')
+  // Siempre garantizar que los usuarios de DEFAULT_USERS estén presentes
+  DEFAULT_USERS.forEach(du => {
+    if (!users.find(u => u.username === du.username)) users.push(du)
+  })
+  return users
+}
+
+// Las fotos van a Storage y en los datos se guarda solo el enlace. Guardarlas dentro
+// de los datos obligaba a descargar unos 10 MB por cada lectura.
+const FOTOS_BUCKET = 'indumentaria-fotos'
+async function subirFoto(blob) {
+  const hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())
+  const path = [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join('') + '.jpg'
+  const bucket = supabase.storage.from(FOTOS_BUCKET)
+  const { error } = await bucket.upload(path, blob, { contentType: 'image/jpeg', cacheControl: '31536000' })
+  // El nombre sale del contenido: si ya existe, es la misma foto
+  const yaExiste = error && (String(error.statusCode) === '409' || /already exists/i.test(error.message))
+  if (error && !yaExiste) throw error
+  return bucket.getPublicUrl(path).data.publicUrl
+}
 
 async function loadFromSupabase() {
-  // Si hay caché, devolverla inmediatamente sin esperar a Supabase.
-  // La detección de cambios externos la maneja el canal Realtime + fallback de 5min.
+  // La copia local se usa solo si coincide con la versión del servidor. Usarla sin
+  // comprobar mostraría datos viejos y, al guardar, pisaría cambios de otros usuarios.
+  const remote = await getRemoteVersion()
+  if (!remote) return null
   const cached = getCache()
-  if (cached?.ts && cached?.data) {
-    console.log('[Load] Caché disponible — carga instantánea sin consulta a Supabase')
-    return { ...cached.data, _maxUpdatedAt: cached.ts }
+  if (cached?.data && cached.sig === remote.sig) {
+    const { data: usersRow, error } = await supabase.from('deposito_state').select('deliveries').eq('id', 2).single()
+    if (!error) {
+      console.log('[Load] Copia local al día — sin descarga completa')
+      return { ...cached.data, users: buildUsers(usersRow), _maxUpdatedAt: remote.ts }
+    }
   }
 
-  // Sin caché: carga completa desde Supabase
-  console.log('[Load] Sin caché — cargando desde Supabase')
-  let remoteTs = null
-  try {
-    const { data: tsRows } = await supabase.from('deposito_state').select('id,updated_at').in('id', [1, 3, 4])
-    if (tsRows?.length) remoteTs = tsRows.reduce((max, row) => Math.max(max, row.updated_at ? new Date(row.updated_at).getTime() : 0), 0)
-  } catch {}
-  if (remoteTs === null) return null
-
+  console.log('[Load] Cargando desde Supabase')
   const [{ data, error }, { data: usersRow }, { data: utiRow }, { data: alertasRow }] = await Promise.all([
     supabase.from('deposito_state').select('articles,deliveries,movimientos,next_id,next_del,next_mov,updated_at').eq('id', 1).single(),
     supabase.from('deposito_state').select('deliveries').eq('id', 2).single(),
@@ -110,23 +156,7 @@ async function loadFromSupabase() {
   if (error || !data) { console.error('[Supabase] Error cargando datos:', error?.message, error?.code, error?.details); return null }
   if (!utiRow) { console.error('[Supabase] Error cargando fila id=3 (plantel/reposiciones) — abortando carga para evitar sobreescribir datos'); return null }
   if (!alertasRow) { console.error('[Supabase] Error cargando fila id=4 (descExtras/repoAlertas) — abortando carga para evitar sobreescribir datos'); return null }
-  let users = (usersRow?.deliveries?.length > 0 && usersRow.deliveries[0]?.username)
-    ? usersRow.deliveries
-    : null
-  if (!users) {
-    try {
-      const raw = JSON.parse(localStorage.getItem(USERS_KEY)) || []
-      users = raw.length > 0
-        ? raw.map(u => ({ displayName: u.username, ...u, role: u.role || 'admin' }))
-        : DEFAULT_USERS
-    } catch { users = DEFAULT_USERS }
-  }
-  // Eliminar usuario legacy con email como username
-  users = users.filter(u => u.username !== 'compras@capenarol.com.uy')
-  // Siempre garantizar que los usuarios de DEFAULT_USERS estén presentes
-  DEFAULT_USERS.forEach(du => {
-    if (!users.find(u => u.username === du.username)) users.push(du)
-  })
+  const users = buildUsers(usersRow)
   const rawDeliveries = data.deliveries || []
   const needsMigration = rawDeliveries.some(d => !d.creadoPor)
   const deliveries = needsMigration
@@ -158,7 +188,7 @@ async function loadFromSupabase() {
       alertasRow?.updated_at ? new Date(alertasRow.updated_at).getTime() : 0,
     ) || null,
   }
-  if (result._maxUpdatedAt) { const { _maxUpdatedAt, ...toCache } = result; setCache(result._maxUpdatedAt, toCache) }
+  if (result._maxUpdatedAt) { const { _maxUpdatedAt, ...toCache } = result; setCache(result._maxUpdatedAt, remote.sig, toCache) }
   return result
 }
 
@@ -195,7 +225,10 @@ async function saveToSupabase(db, isManualSave = false, isFlush = false) {
       cbFailures = 0
       cbOpenUntil = 0
       if (isManualSave) savesBlocked = false
-      setCache(ownSaveTimestamp, db)
+      // Copia local solo si lo último del servidor es lo que se acaba de guardar
+      const saved = await getRemoteVersion()
+      const nowMs = new Date(now).getTime()
+      if (saved && saved.row1 === nowMs && saved.row4 === nowMs) setCache(saved.ts, saved.sig, db)
       try { realtimeChannel?.send({ type: 'broadcast', event: 'saved', payload: { ts: ownSaveTimestamp } }) } catch {}
       return true
     }
@@ -1736,8 +1769,11 @@ ${articlesHtml}
     if (!ok) { showToast('Error al guardar. Verificá la conexión e intentá de nuevo.'); return }
     setModal(null); showToast('Artículo actualizado.')
   }
+  // Achica la foto, la sube y devuelve el enlace (null si no se pudo)
   const compressImage = (file) => new Promise(resolve => {
+    const fallo = (err) => { console.error('[Foto]', err); showToast('No se pudo subir la foto. Verificá la conexión e intentá de nuevo.'); resolve(null) }
     const reader = new FileReader()
+    reader.onerror = () => fallo(reader.error)
     reader.onload = e => {
       const img = new Image()
       img.onload = () => {
@@ -1747,8 +1783,12 @@ ${articlesHtml}
         const canvas = document.createElement('canvas')
         canvas.width = w; canvas.height = h
         canvas.getContext('2d').drawImage(img, 0, 0, w, h)
-        resolve(canvas.toDataURL('image/jpeg', 0.78))
+        canvas.toBlob(blob => {
+          if (!blob) return fallo('No se pudo procesar la imagen')
+          subirFoto(blob).then(resolve, fallo)
+        }, 'image/jpeg', 0.78)
       }
+      img.onerror = () => fallo('Formato de imagen no soportado')
       img.src = e.target.result
     }
     reader.readAsDataURL(file)
@@ -6660,8 +6700,9 @@ tfoot td{padding:9px 12px;font-weight:700}
                     <span>{(utiForm.photos||[]).length === 0 ? 'Subir foto…' : 'Agregar otra foto…'}</span>
                     <input type="file" accept="image/*" multiple style={{display:'none'}} onChange={async e => {
                       const files = [...(e.target.files||[])].slice(0, 6-(utiForm.photos||[]).length)
-                      const b64s = await Promise.all(files.map(compressImage))
-                      setUtiForm(p => ({...p, photos:[...(p.photos||[]),...b64s].slice(0,6)}))
+                      showToast('Subiendo foto…')
+                      const urls = (await Promise.all(files.map(compressImage))).filter(Boolean)
+                      setUtiForm(p => ({...p, photos:[...(p.photos||[]),...urls].slice(0,6)}))
                       e.target.value = ''
                     }} />
                   </label>
@@ -8361,8 +8402,9 @@ tfoot td{padding:9px 12px;font-weight:700}
                     <span>{(na.photos||[]).length === 0 ? 'Subir foto…' : 'Agregar otra foto…'}</span>
                     <input type="file" accept="image/*" multiple style={{display:'none'}} onChange={async e => {
                       const files = [...(e.target.files||[])].slice(0, 6-(na.photos||[]).length)
-                      const b64s = await Promise.all(files.map(compressImage))
-                      setNa(p => ({...p, photos:[...(p.photos||[]),...b64s].slice(0,6)}))
+                      showToast('Subiendo foto…')
+                      const urls = (await Promise.all(files.map(compressImage))).filter(Boolean)
+                      setNa(p => ({...p, photos:[...(p.photos||[]),...urls].slice(0,6)}))
                       e.target.value = ''
                     }} />
                   </label>
@@ -8566,8 +8608,9 @@ tfoot td{padding:9px 12px;font-weight:700}
                     <span>{(editing.photos||[]).length === 0 ? 'Subir foto…' : 'Agregar otra foto…'}</span>
                     <input type="file" accept="image/*" multiple style={{display:'none'}} onChange={async e => {
                       const files = [...(e.target.files||[])].slice(0, 6-(editing.photos||[]).length)
-                      const b64s = await Promise.all(files.map(compressImage))
-                      setEditing(p => ({...p, photos:[...(p.photos||[]),...b64s].slice(0,6)}))
+                      showToast('Subiendo foto…')
+                      const urls = (await Promise.all(files.map(compressImage))).filter(Boolean)
+                      setEditing(p => ({...p, photos:[...(p.photos||[]),...urls].slice(0,6)}))
                       e.target.value = ''
                     }} />
                   </label>
