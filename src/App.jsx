@@ -3155,13 +3155,13 @@ tfoot td{padding:9px 12px;font-weight:700}
                 <input className="field-input" type="email" value={forgotForm.email} onChange={e=>setForgotForm(p=>({...p,email:e.target.value,err:''}))} onKeyDown={e=>e.key==='Enter'&&conEspera(doForgotStep1)} placeholder="correo@ejemplo.com" autoComplete="email" />
               </div>
               {forgotForm.err && <div style={{fontSize:12.5,color:'#C2473D',fontWeight:600}}>{forgotForm.err}</div>}
-              <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',height:44,opacity:enviando?.6:1}} disabled={enviando} onClick={()=>conEspera(doForgotStep1)}>{enviando ? 'Enviando… puede tardar medio minuto' : 'Enviar link de recuperación'}</button>
+              <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',height:44,opacity:enviando?.6:1}} disabled={enviando} onClick={()=>conEspera(doForgotStep1)}>{enviando ? 'Enviando…' : 'Enviar link de recuperación'}</button>
             </>)}
             {forgotForm.step === 2 && (
               <div style={{textAlign:'center',padding:'16px 0'}}>
                 <div style={{fontSize:28,marginBottom:8}}>📬</div>
                 <div style={{fontSize:15,color:'#ccc',fontWeight:600,marginBottom:8}}>Revisá tu correo</div>
-                <div style={{fontSize:13,color:'#8a8a82',lineHeight:1.5}}>Si hay una cuenta con ese correo, te llega un enlace a <b style={{color:'#ddd'}}>{forgotForm.email}</b>.<br/>Abrilo y elegí tu contraseña nueva. Revisá también el correo no deseado.</div>
+                <div style={{fontSize:13,color:'#8a8a82',lineHeight:1.5}}>Si hay una cuenta con ese correo, te llega un enlace a <b style={{color:'#ddd'}}>{forgotForm.email}</b>.<br/>Puede tardar un par de minutos. Abrilo y elegí tu contraseña nueva. Revisá también el correo no deseado.</div>
               </div>
             )}
             <button onClick={()=>setLoginView('login')} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:12,padding:0,textDecoration:'underline'}}>Volver al inicio de sesión</button>
@@ -3220,7 +3220,7 @@ tfoot td{padding:9px 12px;font-weight:700}
               </div>
             </div>
             {regForm.err && <div style={{fontSize:12.5,color:'#C2473D',fontWeight:600}}>{regForm.err}</div>}
-            <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',marginTop:4,height:44,opacity:enviando?.6:1}} disabled={enviando} onClick={()=>conEspera(doRegister)}>{enviando ? 'Creando… puede tardar medio minuto' : 'Crear cuenta'}</button>
+            <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',marginTop:4,height:44,opacity:enviando?.6:1}} disabled={enviando} onClick={()=>conEspera(doRegister)}>{enviando ? 'Creando cuenta…' : 'Crear cuenta'}</button>
           </div>
         )}
 
@@ -3229,7 +3229,7 @@ tfoot td{padding:9px 12px;font-weight:700}
             <div style={{width:56,height:56,borderRadius:'50%',background:'#1e3a2e',display:'flex',alignItems:'center',justifyContent:'center',fontSize:26}}>✓</div>
             <div style={{textAlign:'center'}}>
               <div style={{fontWeight:700,fontSize:15,color:'#fff',marginBottom:6}}>Cuenta creada</div>
-              <div style={{fontSize:13,color:'#8a8a82',lineHeight:1.5}}>Te enviamos un correo para confirmarla.<br/>Tocá el enlace y después ingresá con tu correo y contraseña.</div>
+              <div style={{fontSize:13,color:'#8a8a82',lineHeight:1.5}}>Te enviamos un correo para confirmarla; puede tardar un par de minutos.<br/>Tocá el enlace y después ingresá con tu correo y contraseña.</div>
             </div>
             <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',height:44}} onClick={()=>setLoginView('login')}>Volver al inicio de sesión</button>
           </div>
