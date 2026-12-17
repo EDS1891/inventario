@@ -687,6 +687,14 @@ export default function App() {
     setDb(EMPTY_DB)
     setView('panel')
   }
+  // Evita pedir dos veces el mismo mail mientras se espera la respuesta
+  const enviandoRef = useRef(false)
+  const [enviando, setEnviando] = useState(false)
+  const conEspera = async (accion) => {
+    if (enviandoRef.current) return
+    enviandoRef.current = true; setEnviando(true)
+    try { await accion() } finally { enviandoRef.current = false; setEnviando(false) }
+  }
   // ---- Enlaces de los mails ----
   const enlaceUsado = useRef(false)
   const usarEnlace = async () => {
@@ -3144,10 +3152,10 @@ tfoot td{padding:9px 12px;font-weight:700}
               <div style={{fontSize:13,color:'#8a8a82',marginBottom:2}}>Ingresá el correo con el que te registraste.</div>
               <div className="form-group">
                 <label className="field-label" style={{color:'#8a8a82'}}>CORREO ELECTRÓNICO</label>
-                <input className="field-input" type="email" value={forgotForm.email} onChange={e=>setForgotForm(p=>({...p,email:e.target.value,err:''}))} onKeyDown={e=>e.key==='Enter'&&doForgotStep1()} placeholder="correo@ejemplo.com" autoComplete="email" />
+                <input className="field-input" type="email" value={forgotForm.email} onChange={e=>setForgotForm(p=>({...p,email:e.target.value,err:''}))} onKeyDown={e=>e.key==='Enter'&&conEspera(doForgotStep1)} placeholder="correo@ejemplo.com" autoComplete="email" />
               </div>
               {forgotForm.err && <div style={{fontSize:12.5,color:'#C2473D',fontWeight:600}}>{forgotForm.err}</div>}
-              <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',height:44}} onClick={doForgotStep1}>Enviar link de recuperación</button>
+              <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',height:44,opacity:enviando?.6:1}} disabled={enviando} onClick={()=>conEspera(doForgotStep1)}>{enviando ? 'Enviando… puede tardar medio minuto' : 'Enviar link de recuperación'}</button>
             </>)}
             {forgotForm.step === 2 && (
               <div style={{textAlign:'center',padding:'16px 0'}}>
@@ -3212,7 +3220,7 @@ tfoot td{padding:9px 12px;font-weight:700}
               </div>
             </div>
             {regForm.err && <div style={{fontSize:12.5,color:'#C2473D',fontWeight:600}}>{regForm.err}</div>}
-            <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',marginTop:4,height:44}} onClick={doRegister}>Crear cuenta</button>
+            <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',marginTop:4,height:44,opacity:enviando?.6:1}} disabled={enviando} onClick={()=>conEspera(doRegister)}>{enviando ? 'Creando… puede tardar medio minuto' : 'Crear cuenta'}</button>
           </div>
         )}
 
