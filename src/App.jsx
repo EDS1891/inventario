@@ -76,6 +76,9 @@ let manualSaveInProgress = false
 // Circuit breaker: pause auto-saves after consecutive failures to avoid hammering Supabase
 let cbFailures = 0
 let cbOpenUntil = 0
+// Roles que pueden guardar. La base aplica la misma regla (seguridad_2_cerrar.sql)
+const ROLES_EDITAN = ['admin', 'admin-palacio', 'receptor_reposiciones']
+let puedeGuardar = false
 const CB_MAX_FAILURES = 2
 const CB_BACKOFF_MS = 5 * 60 * 1000
 const CACHE_KEY = 'penarol_inv_cache'
@@ -193,6 +196,7 @@ async function loadFromSupabase() {
 }
 
 async function saveToSupabase(db, isManualSave = false, isFlush = false) {
+  if (!puedeGuardar) return true // usuario de solo lectura: no hay nada que guardar
   if (savesBlocked && !isManualSave) return false
   if (!isManualSave && manualSaveInProgress) return true
   // Circuit breaker: skip auto-saves while paused, but allow manual saves and visibility flush through
@@ -262,6 +266,23 @@ function removeZeroStock(articles) {
     }
   })
   return active
+}
+// Devuelve al depósito lo de una entrega. Si el artículo salió de la lista por quedar
+// sin stock, lo vuelve a crear. Mismo criterio que ind_confirmar_entrega en la base.
+function restituirStock(articulos, lines) {
+  const articles = articulos.map(a => ({...a, sizes:a.sizes.map(z=>({...z}))}))
+  ;(lines || []).forEach(l => {
+    let a = articles.find(x => x.code === l.code && (!l.ubic || x.ubic === l.ubic))
+    if (!a) a = articles.find(x => x.code === l.code)
+    if (!a) {
+      a = { id: Date.now() + articles.length, code: l.code, name: l.name || l.code, cat: '', ubic: l.ubic || '', sizes: [], photos: [] }
+      articles.push(a)
+    }
+    let z = a.sizes.find(x => x.talle === l.talle)
+    if (!z) { z = { talle: l.talle, qty: 0 }; a.sizes.push(z) }
+    z.qty += l.qty
+  })
+  return articles
 }
 function ini(name) {
   const p = (name||'').trim().split(/\s+/)
@@ -435,20 +456,30 @@ export default function App() {
     }
   }, [db])
 
+  // Los datos se cargan recién con la sesión iniciada: sin ella la base no entrega nada
   useEffect(() => {
+    if (!session) return
+    let vigente = true
+    initialLoadDone.current = false
+    setLoadError(false)
+    setLoading(true)
     loadFromSupabase().then(data => {
+      if (!vigente) return
       if (data) {
         if (data._maxUpdatedAt) ownSaveTimestamp = data._maxUpdatedAt
         const { _maxUpdatedAt, ...rest } = data
         setDb({...rest, articles: removeZeroStock(rest.articles || [])})
         saveEnabled.current = true
+        savesBlocked = false
+        setSyncBanner(false)
         setSaveStatus('saved')
       } else {
         setLoadError(true)
       }
       setLoading(false)
     })
-  }, [])
+    return () => { vigente = false }
+  }, [session])
 
   const doLoadSync = () => {
     showToast('Cargando datos del servidor…')
@@ -565,9 +596,10 @@ export default function App() {
     }
   }, [db.articles, view, selectedCode])
 
-  const saveUsers = async (list) => {
+  const saveUsers = async (list, eliminado = null) => {
     // Fetch latest from Supabase first to avoid overwriting users registered from another session
-    const { data: latest } = await supabase.from('deposito_state').select('deliveries').eq('id', 2).single()
+    const { data: latest, error: latestError } = await supabase.from('deposito_state').select('deliveries').eq('id', 2).single()
+    if (latestError) { console.error('Error leyendo usuarios:', latestError.message); showToast('⚠ Error al guardar usuarios. Verificá la conexión.'); return }
     const remoteUsers = (latest?.deliveries?.length > 0 && latest.deliveries[0]?.username) ? latest.deliveries : []
     // Merge: start with remote list, then apply all local changes on top
     const merged = [...remoteUsers]
@@ -577,8 +609,9 @@ export default function App() {
       else merged.push(u)
     })
     DEFAULT_USERS.forEach(du => { if (!merged.find(u => u.username === du.username)) merged.push(du) })
-    setDb(prev => ({ ...prev, users: merged }))
-    supabase.from('deposito_state').upsert({ id: 2, deliveries: merged })
+    const limpios = merged.filter(u => u.username !== eliminado).map(({ password: _p, ...u }) => u) // las contraseñas viven solo en Supabase Auth
+    setDb(prev => ({ ...prev, users: limpios }))
+    supabase.from('deposito_state').upsert({ id: 2, deliveries: limpios })
       .then(({ error }) => { if (error) { console.error('Error guardando usuarios:', error.message); showToast('⚠ Error al guardar usuarios. Verificá la conexión.') } })
   }
   const doLogin = async () => {
@@ -586,17 +619,15 @@ export default function App() {
     const email = usernameInput === 'compras' ? 'compras@deposito.internal' : usernameInput
     if (!email.includes('@')) { setLoginForm(p => ({...p, err:'Usuario o contraseña incorrectos.'})); return }
     const { error: authError } = await supabase.auth.signInWithPassword({ email, password: loginForm.pass })
-    if (authError) { setLoginForm(p => ({...p, err:'Usuario o contraseña incorrectos.'})); return }
-    const found = db.users.find(u => u.username.toLowerCase() === usernameInput)
-    if (!found) { await supabase.auth.signOut(); setLoginForm(p => ({...p, err:'Usuario o contraseña incorrectos.'})); return }
-    if (found.status === 'pendiente') { await supabase.auth.signOut(); setLoginForm(p => ({...p, err:'Tu cuenta está pendiente de aprobación por el administrador.'})); return }
+    if (authError) { setLoginForm(p => ({...p, err: (authError.code === 'email_not_confirmed' || /not confirmed/i.test(authError.message)) ? 'Falta confirmar tu correo: buscá el mail que te enviamos y tocá el enlace.' : 'Usuario o contraseña incorrectos.'})); return }
+    const { data: found, error: userError } = await supabase.rpc('ind_ingresar')
+    const rechazar = async (err) => { await supabase.auth.signOut({ scope: 'local' }); setLoginForm(p => ({...p, err})) }
+    if (userError) return rechazar('No se pudo verificar tu usuario. Intentá de nuevo.')
+    if (!found) return rechazar('Usuario o contraseña incorrectos.')
+    if (found.status === 'pendiente') return rechazar('Tu cuenta está pendiente de aprobación por el administrador.')
     localStorage.setItem(SESSION_KEY, found.username); setSession(found.username); setLoginForm({user:'',pass:'',err:''})
-    supabase.from('deposito_state').select('deliveries').eq('id', 2).single().then(({ data }) => {
-      const remote = data?.deliveries || []
-      if (!remote.find(u => u.username === found.username)) saveUsers(db.users)
-    })
   }
-  const doRegister = () => {
+  const doRegister = async () => {
     const { displayName, email, telefono, cargo, categoria, division, pass, pass2 } = regForm
     if(!displayName.trim()) { setRegForm(p=>({...p,err:'Ingresá tu nombre completo.'})); return }
     if(!email.trim() || !email.includes('@')) { setRegForm(p=>({...p,err:'Ingresá un correo electrónico válido.'})); return }
@@ -607,17 +638,39 @@ export default function App() {
     if(!pass || pass.length < 6) { setRegForm(p=>({...p,err:'La contraseña debe tener al menos 6 caracteres.'})); return }
     if(pass !== pass2) { setRegForm(p=>({...p,err:'Las contraseñas no coinciden.'})); return }
     const username = email.trim().toLowerCase()
-    if(db.users.find(u => u.username.toLowerCase() === username)) { setRegForm(p=>({...p,err:'Ya existe una cuenta con ese correo.'})); return }
-    const newUser = { username, role:'receptor', displayName:displayName.trim(), email:username, telefono:telefono.trim(), cargo, categoria, division, status:'aprobado' }
-    supabase.auth.signUp({ email: username, password: pass }).catch(() => {})
-    saveUsers([...db.users, newUser])
+    // El usuario se agrega a la lista como receptor en su primer ingreso (ind_ingresar)
+    const { data: reg, error: regError } = await supabase.auth.signUp({ email: username, password: pass, options: {
+      emailRedirectTo: window.location.origin,
+      data: { app:'indumentaria', displayName:displayName.trim(), telefono:telefono.trim(), cargo, categoria, division }
+    } })
+    if(regError?.code === 'user_already_exists' || (!regError && reg?.user && !reg.user.identities?.length)) { setRegForm(p=>({...p,err:'Ya existe una cuenta con ese correo.'})); return }
+    if(regError) { setRegForm(p=>({...p,err:'No se pudo crear la cuenta. Intentá de nuevo en unos minutos.'})); return }
+    await supabase.auth.signOut({ scope: 'local' })
     fetch('/api/notify-registro', { method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ displayName:displayName.trim(), email:username, telefono:telefono.trim(), cargo, categoria, division })
     }).catch(() => {})
     setLoginView('registered')
     setRegForm({ displayName:'', email:'', telefono:'', cargo:'', categoria:'', division:'', pass:'', pass2:'', err:'' })
   }
-  const doLogout = () => { supabase.auth.signOut(); localStorage.removeItem(SESSION_KEY); setSession(null) }
+  const doLogout = async () => {
+    // Guardar lo pendiente antes de salir: sin sesión la base ya no acepta cambios
+    clearTimeout(saveTimer.current)
+    if (puedeGuardar && hasPendingSave.current) {
+      showToast('Guardando antes de salir…')
+      if (await saveToSupabase(dbRef.current, false, true)) hasPendingSave.current = false
+      else if (!window.confirm('Hay cambios que no se pudieron guardar. ¿Salir igual y perderlos?')) return
+      hasPendingSave.current = false
+    }
+    saveEnabled.current = false
+    savesBlocked = false
+    setSyncBanner(false)
+    await supabase.auth.signOut({ scope: 'local' })
+    localStorage.removeItem(SESSION_KEY)
+    try { localStorage.removeItem(CACHE_KEY) } catch {}
+    setSession(null)
+    setDb(EMPTY_DB)
+    setView('panel')
+  }
   const doForgotStep1 = async () => {
     const email = forgotForm.email.trim().toLowerCase()
     if(!email) { setForgotForm(p=>({...p,err:'Ingresá tu correo.'})); return }
@@ -647,25 +700,27 @@ export default function App() {
     if (reAuthError) { setChangePassForm(p=>({...p,err:'La contraseña actual es incorrecta.'})); return }
     const { error: updateError } = await supabase.auth.updateUser({ password: newPass })
     if (updateError) { setChangePassForm(p=>({...p,err:'Error al actualizar. Intentá de nuevo.'})); return }
-    saveUsers(db.users.map(u => u.username===session ? {...u, password:newPass} : u))
     setChangePassForm({ current:'', newPass:'', newPass2:'', err:'' })
     closeModal()
     showToast('Contraseña actualizada correctamente.')
   }
   const openUserMgmt = () => { setUserMgmt({ list:db.users, newUser:'', newPass:'', newDisplayName:'', newRole:'receptor', err:'' }); setModal('usuarios') }
   const addUser = () => {
-    const u = userMgmt.newUser.trim(); const p = userMgmt.newPass.trim()
-    if(!u || !p) { setUserMgmt(x=>({...x,err:'Completá usuario y contraseña.'})); return }
+    // Solo reserva el rol: la contraseña la crea la persona al registrarse con ese correo
+    const u = userMgmt.newUser.trim().toLowerCase()
+    if(!u.includes('@')) { setUserMgmt(x=>({...x,err:'Ingresá el correo de la persona.'})); return }
     if(userMgmt.list.find(x => x.username.toLowerCase()===u.toLowerCase())) { setUserMgmt(x=>({...x,err:'Ese usuario ya existe.'})); return }
     const displayName = userMgmt.newDisplayName.trim() || u
-    const list = [...userMgmt.list, {username:u, password:p, role:userMgmt.newRole||'receptor', displayName, status:'aprobado'}]
+    const list = [...userMgmt.list, {username:u, email:u, role:userMgmt.newRole||'receptor', displayName, status:'aprobado'}]
     saveUsers(list)
     setUserMgmt(x=>({...x,list,newUser:'',newPass:'',newDisplayName:'',newRole:'receptor',err:''}))
   }
   const deleteUser = (username) => {
     if(username === session) { showToast('No podés eliminar tu propio usuario.'); return }
+    const u = db.users.find(x => x.username === username)
+    if (!window.confirm(`¿Eliminar a ${u?.displayName || username}? No va a poder ingresar más.`)) return
     const list = userMgmt.list.filter(u => u.username !== username)
-    saveUsers(list)
+    saveUsers(list, username)
     setUserMgmt(x=>({...x,list}))
   }
   const approveUser = (username) => {
@@ -678,7 +733,7 @@ export default function App() {
     const u = db.users.find(x => x.username === username)
     if (!window.confirm(`¿Rechazar y eliminar a ${u?.displayName || username}? Esta acción no se puede deshacer.`)) return
     const list = db.users.filter(u => u.username !== username)
-    saveUsers(list)
+    saveUsers(list, username)
     setUserMgmt(x=>({...x, list}))
     showToast('Usuario rechazado y eliminado.')
   }
@@ -1807,18 +1862,7 @@ ${articlesHtml}
     if(c.kind === 'delivery') {
       setDb(s => {
         const del = s.deliveries.find(d => d.id === c.id); if(!del) return {...s}
-        const articles = s.articles.map(a => ({...a, sizes:a.sizes.map(z=>({...z}))}))
-        del.lines.forEach(l => {
-          let a = articles.find(x => x.code === l.code && (!l.ubic || x.ubic === l.ubic))
-          if (!a) a = articles.find(x => x.code === l.code)
-          if (!a) {
-            a = { id: Date.now() + articles.length, code: l.code, name: l.name || l.code, cat: '', ubic: l.ubic || '', sizes: [], photos: [] }
-            articles.push(a)
-          }
-          let z = a.sizes.find(x => x.talle === l.talle)
-          if (!z) { z = { talle: l.talle, qty: 0 }; a.sizes.push(z) }
-          z.qty += l.qty
-        })
+        const articles = restituirStock(s.articles, del.lines)
         return {...s, articles, deliveries:s.deliveries.filter(d=>d.id!==c.id), movimientos:s.movimientos.filter(m=>m.delId!==c.id)}
       })
       showToast('Entrega eliminada y stock restituido.')
@@ -1850,8 +1894,21 @@ ${articlesHtml}
     const u = db.users.find(u => u.displayName === del?.creadoPor || u.username === del?.creadoPor)
     return u?.username || null
   }
-  const receptorAceptar = (delId) => {
+  const confirmarEntrega = async (delId, aceptar, motivo) => {
+    const { data: momento, error } = await supabase.rpc('ind_confirmar_entrega', { p_id: delId, p_aceptar: aceptar, p_motivo: motivo || '' })
+    if (error) {
+      console.error('[Entrega]', error.message)
+      showToast(error.code === 'P0001' ? 'Esa entrega ya no está pendiente. Actualizá la página.' : 'No se pudo confirmar la entrega. Verificá la conexión.')
+      return false
+    }
+    const ts = new Date(momento).getTime()
+    ownSaveTimestamp = Math.max(ownSaveTimestamp, ts)
+    try { realtimeChannel?.send({ type: 'broadcast', event: 'saved', payload: { ts } }) } catch {}
+    return true
+  }
+  const receptorAceptar = async (delId) => {
     const del = db.deliveries.find(d => d.id === delId)
+    if (!puedeGuardar && !await confirmarEntrega(delId, true)) return
     setDb(s => {
       const deliveries = s.deliveries.map(d => d.id === delId ? {...d, status:'aceptado', confirmedAt:today()} : d)
       return {...s, deliveries}
@@ -1865,13 +1922,13 @@ ${articlesHtml}
       }).catch(() => {})
     }
   }
-  const receptorRechazar = (delId, motivo) => {
+  const receptorRechazar = async (delId, motivo) => {
     const del = db.deliveries.find(d => d.id === delId)
+    if (!puedeGuardar && !await confirmarEntrega(delId, false, motivo)) return
     setDb(s => {
       const del = s.deliveries.find(d => d.id === delId); if(!del) return {...s}
       // revert stock
-      const articles = s.articles.map(a => ({...a, sizes:a.sizes.map(z=>({...z}))}))
-      del.lines.forEach(l => { const a=articles.find(x=>x.code===l.code); const z=a&&a.sizes.find(x=>x.talle===l.talle); if(z) z.qty+=l.qty })
+      const articles = restituirStock(s.articles, del.lines)
       const deliveries = s.deliveries.map(d => d.id === delId ? {...d, status:'rechazado', confirmedAt:today(), motivoRechazo: motivo||''} : d)
       return {...s, articles, deliveries}
     })
@@ -1895,6 +1952,7 @@ ${articlesHtml}
   const currentUser = allUsers.find(u => u.username === session) || null
   const isReceptor  = currentUser?.role === 'receptor' || currentUser?.role === 'receptor_reposiciones'
   const isReceptorReposiciones = currentUser?.role === 'receptor_reposiciones'
+  puedeGuardar = ROLES_EDITAN.includes(currentUser?.role)
   const isSoloVista = currentUser?.role === 'solo-vista'
   const isAdmin = currentUser?.role === 'admin' || currentUser?.role === 'admin-palacio'
   const hideMoney = currentUser?.role === 'admin-palacio'
@@ -3119,7 +3177,7 @@ tfoot td{padding:9px 12px;font-weight:700}
             <div style={{width:56,height:56,borderRadius:'50%',background:'#1e3a2e',display:'flex',alignItems:'center',justifyContent:'center',fontSize:26}}>✓</div>
             <div style={{textAlign:'center'}}>
               <div style={{fontWeight:700,fontSize:15,color:'#fff',marginBottom:6}}>Cuenta creada</div>
-              <div style={{fontSize:13,color:'#8a8a82',lineHeight:1.5}}>Tu cuenta está lista.<br/>Ya podés ingresar con tu correo y contraseña.</div>
+              <div style={{fontSize:13,color:'#8a8a82',lineHeight:1.5}}>Te enviamos un correo para confirmarla.<br/>Tocá el enlace y después ingresá con tu correo y contraseña.</div>
             </div>
             <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',height:44}} onClick={()=>setLoginView('login')}>Volver al inicio de sesión</button>
           </div>
@@ -3146,6 +3204,7 @@ tfoot td{padding:9px 12px;font-weight:700}
         {localBackup && <button onClick={() => { const {data, ts} = localBackup; setDb({...data, articles: removeZeroStock(data.articles || [])}); saveEnabled.current = true; setSaveStatus('error'); setLoadError(false); setLoading(false); showToast('Datos locales restaurados. Presioná ↺ cuando vuelva la conexión.') }} style={{background:'none',color:'#8a8a82',border:'1px solid #333',borderRadius:8,padding:'8px 20px',fontSize:13,cursor:'pointer'}}>
           USAR DATOS LOCALES ({new Date(localBackup.ts).toLocaleTimeString('es-UY', {hour:'2-digit',minute:'2-digit'})})
         </button>}
+        <button onClick={doLogout} style={{background:'none',color:'#8a8a82',border:'none',fontSize:13,cursor:'pointer',textDecoration:'underline'}}>Cerrar sesión</button>
       </div>
     )
   }
@@ -3203,7 +3262,7 @@ tfoot td{padding:9px 12px;font-weight:700}
               </div>
             </div>
             <div style={{display:'flex',justifyContent:'flex-end',gap:2}}>
-              <button title="Sincronizar" onClick={() => { setSaveStatus('saving'); showToast('Guardando…'); saveToSupabase(db, true).then(ok => { if (ok) { setSaveStatus('saved'); showToast('Datos sincronizados.') } else { setSaveStatus('error'); showToast(savesBlocked ? 'Sincronizá primero — hay cambios de otro usuario.' : 'Error al sincronizar. Verificá la conexión.') } }) }} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:18,padding:'0 6px'}}>↺</button>
+              <button title="Sincronizar" onClick={() => { if (!puedeGuardar) { doLoadSync(); return } setSaveStatus('saving'); showToast('Guardando…'); saveToSupabase(db, true).then(ok => { if (ok) { setSaveStatus('saved'); showToast('Datos sincronizados.') } else { setSaveStatus('error'); showToast(savesBlocked ? 'Sincronizá primero — hay cambios de otro usuario.' : 'Error al sincronizar. Verificá la conexión.') } }) }} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:18,padding:'0 6px'}}>↺</button>
               <button title="Cambiar contraseña" onClick={()=>{setChangePassForm({current:'',newPass:'',newPass2:'',err:''});setModal('cambiar-pass')}} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:16,padding:'0 6px'}}>🔑</button>
               <button title="Cerrar sesión" onClick={doLogout} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:18,padding:'0 6px'}}>⏻</button>
             </div>
@@ -4719,7 +4778,7 @@ tfoot td{padding:9px 12px;font-weight:700}
             </div>
           </div>
           <div style={{display:'flex',justifyContent:'flex-end',gap:2}}>
-            <button title="Sincronizar con servidor" onClick={() => { setSaveStatus('saving'); showToast('Guardando…'); saveToSupabase(db, true).then(ok => { if (ok) { setSaveStatus('saved'); showToast('Datos sincronizados.') } else { setSaveStatus('error'); showToast(savesBlocked ? 'Sincronizá primero — hay cambios de otro usuario.' : 'Error al sincronizar. Verificá la conexión.') } }) }} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:18,padding:'0 6px'}}>↺</button>
+            <button title="Sincronizar con servidor" onClick={() => { if (!puedeGuardar) { doLoadSync(); return } setSaveStatus('saving'); showToast('Guardando…'); saveToSupabase(db, true).then(ok => { if (ok) { setSaveStatus('saved'); showToast('Datos sincronizados.') } else { setSaveStatus('error'); showToast(savesBlocked ? 'Sincronizá primero — hay cambios de otro usuario.' : 'Error al sincronizar. Verificá la conexión.') } }) }} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:18,padding:'0 6px'}}>↺</button>
             <button title="Cambiar contraseña" onClick={()=>{setChangePassForm({current:'',newPass:'',newPass2:'',err:''});setModal('cambiar-pass')}} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:16,padding:'0 6px'}}>🔑</button>
             <button title="Gestionar usuarios" onClick={openUserMgmt} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:18,padding:'0 6px'}}>⚙</button>
             <button title="Cerrar sesión" onClick={doLogout} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:18,padding:'0 6px'}}>⏻</button>
@@ -8753,15 +8812,10 @@ tfoot td{padding:9px 12px;font-weight:700}
               <div style={{borderTop:'1px solid #E7E7E3',paddingTop:16}}>
                 <div style={{fontSize:12,fontWeight:700,color:'#8a8a82',letterSpacing:'.04em',marginBottom:10}}>AGREGAR USUARIO</div>
                 <div style={{display:'flex',flexDirection:'column',gap:10,marginBottom:10}}>
-                  <div className="form-cols-2">
-                    <div className="form-group">
-                      <label className="field-label">Usuario</label>
-                      <input className="field-input" value={userMgmt.newUser} onChange={e=>setUserMgmt(p=>({...p,newUser:e.target.value,err:''}))} placeholder="nombre de usuario" />
-                    </div>
-                    <div className="form-group">
-                      <label className="field-label">Contraseña</label>
-                      <input className="field-input" type="password" value={userMgmt.newPass} onChange={e=>setUserMgmt(p=>({...p,newPass:e.target.value,err:''}))} placeholder="••••••••" />
-                    </div>
+                  <div className="form-group">
+                    <label className="field-label">Correo</label>
+                    <input className="field-input" type="email" value={userMgmt.newUser} onChange={e=>setUserMgmt(p=>({...p,newUser:e.target.value,err:''}))} placeholder="nombre@capenarol.com.uy" />
+                    <div style={{fontSize:11.5,color:'#8a8a82',marginTop:4}}>Después la persona entra a Registrarse con este correo y elige su contraseña. Ingresa con el rol que le des acá.</div>
                   </div>
                   <div className="form-group">
                     <label className="field-label">Nombre completo</label>
