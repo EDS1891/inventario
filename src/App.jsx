@@ -53,6 +53,7 @@ const EXTRAS_PRENDAS = [
 
 const DEFAULT_USERS = [
   { username:'compras', role:'admin', displayName:'Compras Peñarol', status:'aprobado' },
+  { username:'edominguez@capenarol.com.uy', role:'admin', displayName:'Emiliano Dominguez', status:'aprobado' },
   { username:'iabella@capenarol.com.uy', role:'receptor', displayName:'Ignacio Abella Goday', status:'aprobado' },
   { username:'jfalero@capenarol.com.uy', role:'receptor', displayName:'Joaquín Falero', status:'aprobado' },
   { username:'rferrari@capenarol.com.uy', role:'receptor', displayName:'Rodrigo Ferrari', status:'aprobado' },
@@ -584,20 +585,25 @@ export default function App() {
     setRegForm({ displayName:'', email:'', telefono:'', cargo:'', categoria:'', division:'', pass:'', pass2:'', err:'' })
   }
   const doLogout = () => { supabase.auth.signOut(); localStorage.removeItem(SESSION_KEY); setSession(null) }
-  const doForgotStep1 = () => {
+  const doForgotStep1 = async () => {
     const email = forgotForm.email.trim().toLowerCase()
     if(!email) { setForgotForm(p=>({...p,err:'Ingresá tu correo.'})); return }
-    if(!db.users.find(u => u.username.toLowerCase() === email)) { setForgotForm(p=>({...p,err:'No existe una cuenta con ese correo.'})); return }
+    const { error } = await supabase.auth.resetPasswordForEmail(email, {
+      redirectTo: window.location.origin + '?reset=1'
+    })
+    if (error) { setForgotForm(p=>({...p,err:'No existe una cuenta con ese correo.'})); return }
     setForgotForm(p=>({...p,step:2,err:''}))
   }
-  const doForgotStep2 = () => {
-    const { email, newPass, newPass2 } = forgotForm
+  const doForgotStep2 = async () => {
+    const { newPass, newPass2 } = forgotForm
     if(!newPass || newPass.length < 6) { setForgotForm(p=>({...p,err:'La contraseña debe tener al menos 6 caracteres.'})); return }
     if(newPass !== newPass2) { setForgotForm(p=>({...p,err:'Las contraseñas no coinciden.'})); return }
-    saveUsers(db.users.map(u => u.username.toLowerCase()===email.trim().toLowerCase() ? {...u,password:newPass} : u))
+    const { error } = await supabase.auth.updateUser({ password: newPass })
+    if(error) { setForgotForm(p=>({...p,err:'Error al actualizar. Revisá el link del email.'})); return }
     setForgotForm({ email:'', newPass:'', newPass2:'', step:1, err:'' })
     setLoginView('login')
     setLoginForm(p=>({...p,err:''}))
+    showToast('Contraseña actualizada. Ya podés ingresar.')
   }
   const doChangePass = async () => {
     const { current, newPass, newPass2 } = changePassForm
@@ -2992,25 +2998,22 @@ tfoot td{padding:9px 12px;font-weight:700}
 
         {loginView === 'forgot' && (
           <div style={{display:'flex',flexDirection:'column',gap:14}}>
-            <div style={{fontSize:13,color:'#8a8a82',marginBottom:2}}>{forgotForm.step===1 ? 'Ingresá el correo con el que te registraste.' : 'Elegí una nueva contraseña.'}</div>
-            {forgotForm.step === 1 && (
+            {forgotForm.step === 1 && (<>
+              <div style={{fontSize:13,color:'#8a8a82',marginBottom:2}}>Ingresá el correo con el que te registraste.</div>
               <div className="form-group">
                 <label className="field-label" style={{color:'#8a8a82'}}>CORREO ELECTRÓNICO</label>
                 <input className="field-input" type="email" value={forgotForm.email} onChange={e=>setForgotForm(p=>({...p,email:e.target.value,err:''}))} onKeyDown={e=>e.key==='Enter'&&doForgotStep1()} placeholder="correo@ejemplo.com" autoComplete="email" />
               </div>
-            )}
-            {forgotForm.step === 2 && (<>
-              <div className="form-group">
-                <label className="field-label" style={{color:'#8a8a82'}}>NUEVA CONTRASEÑA</label>
-                <input className="field-input" type="password" value={forgotForm.newPass} onChange={e=>setForgotForm(p=>({...p,newPass:e.target.value,err:''}))} placeholder="Mín. 6 caracteres" />
-              </div>
-              <div className="form-group">
-                <label className="field-label" style={{color:'#8a8a82'}}>REPETIR CONTRASEÑA</label>
-                <input className="field-input" type="password" value={forgotForm.newPass2} onChange={e=>setForgotForm(p=>({...p,newPass2:e.target.value,err:''}))} placeholder="••••••••" />
-              </div>
+              {forgotForm.err && <div style={{fontSize:12.5,color:'#C2473D',fontWeight:600}}>{forgotForm.err}</div>}
+              <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',height:44}} onClick={doForgotStep1}>Enviar link de recuperación</button>
             </>)}
-            {forgotForm.err && <div style={{fontSize:12.5,color:'#C2473D',fontWeight:600}}>{forgotForm.err}</div>}
-            <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',height:44}} onClick={forgotForm.step===1?doForgotStep1:doForgotStep2}>{forgotForm.step===1?'Continuar':'Guardar contraseña'}</button>
+            {forgotForm.step === 2 && (
+              <div style={{textAlign:'center',padding:'16px 0'}}>
+                <div style={{fontSize:28,marginBottom:8}}>📬</div>
+                <div style={{fontSize:15,color:'#ccc',fontWeight:600,marginBottom:8}}>Revisá tu correo</div>
+                <div style={{fontSize:13,color:'#8a8a82',lineHeight:1.5}}>Te enviamos un link de recuperación a <b style={{color:'#ddd'}}>{forgotForm.email}</b>.<br/>Hacé click en el link del email para ingresar.</div>
+              </div>
+            )}
             <button onClick={()=>setLoginView('login')} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:12,padding:0,textDecoration:'underline'}}>Volver al inicio de sesión</button>
           </div>
         )}
