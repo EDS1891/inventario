@@ -55,7 +55,7 @@ begin
     'categoria', left(coalesce(m ->> 'categoria', ''), 100),
     'division', left(coalesce(m ->> 'division', ''), 100));
   update public.deposito_state set deliveries = lista || jsonb_build_array(u) where id = 2;
-  return u;
+  return u || '{"nuevo": true}'::jsonb; -- para que la app avise al administrador
 end $$;
 
 -- El receptor acepta o rechaza una entrega pendiente dirigida a él. Es lo único que

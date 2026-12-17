@@ -1,18 +1,23 @@
-import nodemailer from 'nodemailer'
+import { quienLlama, correoDeUsuario, limpio, limpiarLineas, enviar } from '../lib/correo.js'
 
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*')
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS')
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
-  if (req.method === 'OPTIONS') return res.status(200).end()
-
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' })
   }
 
-  const { type, to, creadorDisplayName, receptorNombre, delId, lines, persona, motivo } = req.body
+  const llama = await quienLlama(req)
+  if (!llama) return res.status(401).json({ error: 'Iniciá sesión' })
 
-  if (!to || !type || !delId) {
+  const type = req.body?.type
+  const to = correoDeUsuario(llama.usuarios, req.body?.to)
+  const creadorDisplayName = limpio(req.body?.creadorDisplayName)
+  const receptorNombre = limpio(llama.yo.displayName || llama.yo.username)
+  const delId = limpio(req.body?.delId, 20)
+  const lines = limpiarLineas(req.body?.lines)
+  const persona = limpio(req.body?.persona)
+  const motivo = limpio(req.body?.motivo, 1000)
+
+  if (!to || !['aceptado', 'rechazado'].includes(type) || !delId) {
     return res.status(400).json({ error: 'Faltan datos' })
   }
 
@@ -24,18 +29,6 @@ export default async function handler(req, res) {
   const accionEmoji = esAceptado ? '✓' : '✕'
 
   try {
-    const transporter = nodemailer.createTransport({
-      host: 'smtp.office365.com',
-      port: 587,
-      secure: false,
-      requireTLS: true,
-      auth: {
-        user: process.env.SMTP_USER,
-        pass: process.env.SMTP_PASS,
-      },
-      tls: { rejectUnauthorized: false }
-    })
-
     const linesHtml = (lines || []).map(l => `
       <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #eee;font-size:14px">
         <span>${l.name} – Talle ${l.talle}</span>
@@ -77,8 +70,7 @@ export default async function handler(req, res) {
     const textMotivo = !esAceptado && motivo ? `\nMotivo: ${motivo}` : ''
     const linesTxt = (lines || []).map(l => `• ${l.name} – Talle ${l.talle} (x${l.qty})`).join('\n')
 
-    await transporter.sendMail({
-      from: '"Indumentaria Peñarol" <edominguez@capenarol.com.uy>',
+    await enviar({
       to,
       subject: `Entrega #${delId} ${accionLabel} — ${receptorNombre || 'Receptor'}`,
       text: `Hola ${creadorDisplayName || to},\n\nLa entrega #${delId} fue ${accionLabel} por ${receptorNombre || 'el receptor'}.${textMotivo}\n\nDetalle:\n${linesTxt}\n\nIngresá a https://indumentaria-cap.vercel.app\n\nDepósito Peñarol`,
@@ -89,6 +81,6 @@ export default async function handler(req, res) {
 
   } catch (err) {
     console.error('Error enviando notificación de confirmación:', err.message)
-    res.status(500).json({ error: err.message })
+    res.status(500).json({ error: 'No se pudo enviar el mail' })
   }
 }

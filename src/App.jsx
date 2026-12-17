@@ -135,6 +135,24 @@ async function subirFoto(blob) {
   return bucket.getPublicUrl(path).data.publicUrl
 }
 
+// Pide al servidor que mande un mail. Va con la sesión: sin ella el servidor lo rechaza.
+async function avisar(ruta, datos) {
+  const { data: { session } } = await supabase.auth.getSession()
+  return fetch(ruta, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session?.access_token || ''}` },
+    body: JSON.stringify(datos),
+  })
+}
+
+// Enlaces de los mails: ?token_hash=...&type=recovery (contraseña) o type=email (confirmar cuenta).
+// Se usan recién al tocar el botón, porque Outlook abre los enlaces al revisarlos y los gastaría.
+const ENLACE = (() => {
+  const q = new URLSearchParams(window.location.search)
+  const token_hash = q.get('token_hash'), type = q.get('type')
+  return token_hash && ['recovery', 'email'].includes(type) ? { token_hash, type } : null
+})()
+
 async function loadFromSupabase() {
   // La copia local se usa solo si coincide con la versión del servidor. Usarla sin
   // comprobar mostraría datos viejos y, al guardar, pisaría cambios de otros usuarios.
@@ -406,8 +424,8 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [depositosOpen, setDepositosOpen] = useState(false)
   const [reposicionesOpen, setReposicionesOpen] = useState(false)
-  const [session, setSession] = useState(() => localStorage.getItem(SESSION_KEY) || null)
-  const [loginView, setLoginView] = useState('login')
+  const [session, setSession] = useState(() => ENLACE ? null : (localStorage.getItem(SESSION_KEY) || null))
+  const [loginView, setLoginView] = useState(ENLACE ? ENLACE.type : 'login')
   const [loginForm, setLoginForm] = useState({ user:'', pass:'', err:'' })
   const [regForm, setRegForm] = useState({ displayName:'', email:'', telefono:'', cargo:'', categoria:'', division:'', pass:'', pass2:'', err:'' })
   const [forgotForm, setForgotForm] = useState({ email:'', newPass:'', newPass2:'', step:1, err:'' })
@@ -625,6 +643,7 @@ export default function App() {
     if (userError) return rechazar('No se pudo verificar tu usuario. Intentá de nuevo.')
     if (!found) return rechazar('Usuario o contraseña incorrectos.')
     if (found.status === 'pendiente') return rechazar('Tu cuenta está pendiente de aprobación por el administrador.')
+    if (found.nuevo) avisar('/api/notify-registro', {}).catch(() => {}) // primer ingreso: avisa al administrador
     localStorage.setItem(SESSION_KEY, found.username); setSession(found.username); setLoginForm({user:'',pass:'',err:''})
   }
   const doRegister = async () => {
@@ -646,9 +665,6 @@ export default function App() {
     if(regError?.code === 'user_already_exists' || (!regError && reg?.user && !reg.user.identities?.length)) { setRegForm(p=>({...p,err:'Ya existe una cuenta con ese correo.'})); return }
     if(regError) { setRegForm(p=>({...p,err:'No se pudo crear la cuenta. Intentá de nuevo en unos minutos.'})); return }
     await supabase.auth.signOut({ scope: 'local' })
-    fetch('/api/notify-registro', { method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ displayName:displayName.trim(), email:username, telefono:telefono.trim(), cargo, categoria, division })
-    }).catch(() => {})
     setLoginView('registered')
     setRegForm({ displayName:'', email:'', telefono:'', cargo:'', categoria:'', division:'', pass:'', pass2:'', err:'' })
   }
@@ -671,25 +687,45 @@ export default function App() {
     setDb(EMPTY_DB)
     setView('panel')
   }
+  // ---- Enlaces de los mails ----
+  const enlaceUsado = useRef(false)
+  const usarEnlace = async () => {
+    if (enlaceUsado.current) return true
+    const { error } = await supabase.auth.verifyOtp(ENLACE)
+    if (!error) enlaceUsado.current = true
+    return !error
+  }
+  const salirDelEnlace = () => { window.location.replace(window.location.origin) }
+  const terminarEnlace = async (aviso) => {
+    await supabase.auth.signOut({ scope: 'local' })
+    localStorage.removeItem(SESSION_KEY)
+    try { localStorage.removeItem(CACHE_KEY) } catch {}
+    window.history.replaceState(null, '', window.location.pathname)
+    setForgotForm({ email:'', newPass:'', newPass2:'', step:1, err:'' })
+    setLoginForm({ user:'', pass:'', err:'', ok:aviso })
+    setLoginView('login')
+  }
+  const doConfirmarCorreo = async () => {
+    if (!await usarEnlace()) { setForgotForm(p=>({...p,err:'El enlace venció o ya se usó. Probá ingresar; si no podés, pedí uno nuevo desde "¿Olvidaste tu contraseña?".'})); return }
+    terminarEnlace('Correo confirmado. Ya podés ingresar.')
+  }
   const doForgotStep1 = async () => {
     const email = forgotForm.email.trim().toLowerCase()
     if(!email) { setForgotForm(p=>({...p,err:'Ingresá tu correo.'})); return }
     const { error } = await supabase.auth.resetPasswordForEmail(email, {
-      redirectTo: window.location.origin + '?reset=1'
+      redirectTo: window.location.origin
     })
-    if (error) { setForgotForm(p=>({...p,err:'No existe una cuenta con ese correo.'})); return }
+    if (error) { setForgotForm(p=>({...p,err:'No se pudo enviar el correo. Intentá de nuevo en unos minutos.'})); return }
     setForgotForm(p=>({...p,step:2,err:''}))
   }
   const doForgotStep2 = async () => {
     const { newPass, newPass2 } = forgotForm
     if(!newPass || newPass.length < 6) { setForgotForm(p=>({...p,err:'La contraseña debe tener al menos 6 caracteres.'})); return }
     if(newPass !== newPass2) { setForgotForm(p=>({...p,err:'Las contraseñas no coinciden.'})); return }
+    if (!await usarEnlace()) { setForgotForm(p=>({...p,err:'El enlace venció o ya se usó. Pedí uno nuevo.'})); return }
     const { error } = await supabase.auth.updateUser({ password: newPass })
-    if(error) { setForgotForm(p=>({...p,err:'Error al actualizar. Revisá el link del email.'})); return }
-    setForgotForm({ email:'', newPass:'', newPass2:'', step:1, err:'' })
-    setLoginView('login')
-    setLoginForm(p=>({...p,err:''}))
-    showToast('Contraseña actualizada. Ya podés ingresar.')
+    if(error) { setForgotForm(p=>({...p,err: error.code === 'same_password' ? 'Elegí una contraseña distinta a la anterior.' : 'No se pudo actualizar. Intentá de nuevo.'})); return }
+    terminarEnlace('Contraseña actualizada. Ya podés ingresar.')
   }
   const doChangePass = async () => {
     const { current, newPass, newPass2 } = changePassForm
@@ -1337,16 +1373,12 @@ ${articlesHtml}
       const recipient = db.users.find(u => u.username === delSnapshot.toUser)
       const recipientEmail = recipient?.email || (recipient?.username?.includes('@') ? recipient?.username : null)
       if (recipientEmail) {
-        fetch('/api/send-email', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        avisar('/api/send-email', {
             to: recipientEmail,
             displayName: recipient.displayName || recipient.username,
             lines: delSnapshot.lines,
             delId,
           })
-        })
         .then(r => r.json())
         .then(d => { if (d.ok) showToast('Email enviado a ' + recipientEmail); else showToast('Error al enviar email.') })
         .catch(() => showToast('No se pudo conectar con el servidor de email.'))
@@ -1473,16 +1505,12 @@ ${articlesHtml}
       const recipient = db.users.find(u => u.username === nd.toUser)
       const recipientEmail = recipient?.email || (recipient?.username?.includes('@') ? recipient?.username : null)
       if (recipientEmail) {
-        fetch('/api/send-email', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        avisar('/api/send-email', {
             to: recipientEmail,
             displayName: recipient.displayName || recipient.username,
             lines: nd.lines,
             delId: db.nextDel,
           })
-        })
         .then(r => r.json())
         .then(d => { if (d.ok) { showToast('Email de notificación enviado a ' + recipientEmail) } else { showToast('Error al enviar email: ' + (d.error || 'error desconocido')) } })
         .catch(() => showToast('No se pudo conectar con el servidor de email.'))
@@ -1916,10 +1944,7 @@ ${articlesHtml}
     showToast('Entrega aceptada.')
     const creadorEmail = getCreadorEmail(del)
     if (creadorEmail) {
-      fetch('/api/notify-confirmacion', {
-        method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ type:'aceptado', to: creadorEmail, creadorDisplayName: del.creadoPor, receptorNombre: currentUser?.displayName||session, delId, lines: del.lines, persona: del.persona })
-      }).catch(() => {})
+      avisar('/api/notify-confirmacion', { type:'aceptado', to: creadorEmail, creadorDisplayName: del.creadoPor, receptorNombre: currentUser?.displayName||session, delId, lines: del.lines, persona: del.persona }).catch(() => {})
     }
   }
   const receptorRechazar = async (delId, motivo) => {
@@ -1936,10 +1961,7 @@ ${articlesHtml}
     showToast('Entrega rechazada y stock restituido.')
     const creadorEmail = getCreadorEmail(del)
     if (creadorEmail) {
-      fetch('/api/notify-confirmacion', {
-        method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ type:'rechazado', to: creadorEmail, creadorDisplayName: del.creadoPor, receptorNombre: currentUser?.displayName||session, delId, lines: del.lines, persona: del.persona, motivo })
-      }).catch(() => {})
+      avisar('/api/notify-confirmacion', { type:'rechazado', to: creadorEmail, creadorDisplayName: del.creadoPor, receptorNombre: currentUser?.displayName||session, delId, lines: del.lines, persona: del.persona, motivo }).catch(() => {})
     }
   }
 
@@ -2852,16 +2874,12 @@ tfoot td{padding:9px 12px;font-weight:700}
       const recipient = db.users.find(u => u.username === toUser)
       const recipientEmail = recipient?.email || (toUser.includes('@') ? toUser : null)
       if (recipientEmail) {
-        fetch('/api/send-email', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        avisar('/api/send-email', {
             to: recipientEmail,
             displayName: recipient?.displayName || toUser,
             lines: capturedLines.map(l => ({ name: l.name || l.code, talle: l.talle, qty: l.qty })),
             delId,
           })
-        })
         .then(r => r.json())
         .then(d => { if (d.ok) showToast('Email enviado a ' + recipientEmail); else showToast('Error al enviar email.') })
         .catch(() => showToast('No se pudo conectar con el servidor de email.'))
@@ -3088,12 +3106,38 @@ tfoot td{padding:9px 12px;font-weight:700}
               <label className="field-label" style={{color:'#8a8a82'}}>CONTRASEÑA</label>
               <input className="field-input" type="password" value={loginForm.pass} onChange={e=>setLoginForm(p=>({...p,pass:e.target.value,err:''}))} onKeyDown={e=>e.key==='Enter'&&doLogin()} placeholder="••••••••" autoComplete="current-password" />
             </div>
+            {loginForm.ok && !loginForm.err && <div style={{fontSize:12.5,color:'#5fce8f',fontWeight:600}}>{loginForm.ok}</div>}
             {loginForm.err && <div style={{fontSize:12.5,color:'#C2473D',fontWeight:600}}>{loginForm.err}</div>}
             <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',marginTop:4,height:44}} onClick={doLogin}>Ingresar</button>
             <button onClick={()=>{setLoginView('forgot');setForgotForm({email:'',newPass:'',newPass2:'',step:1,err:''})}} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:12,marginTop:4,padding:0,textDecoration:'underline'}}>¿Olvidaste tu contraseña?</button>
           </div>
         )}
 
+        {loginView === 'recovery' && (
+          <div style={{display:'flex',flexDirection:'column',gap:14}}>
+            <div style={{fontSize:15,color:'#fff',fontWeight:700}}>Elegí tu contraseña nueva</div>
+            <div className="form-group">
+              <label className="field-label" style={{color:'#8a8a82'}}>CONTRASEÑA NUEVA</label>
+              <input className="field-input" type="password" autoComplete="new-password" value={forgotForm.newPass} onChange={e=>setForgotForm(p=>({...p,newPass:e.target.value,err:''}))} placeholder="Mín. 6 caracteres" />
+            </div>
+            <div className="form-group">
+              <label className="field-label" style={{color:'#8a8a82'}}>REPETIR CONTRASEÑA</label>
+              <input className="field-input" type="password" autoComplete="new-password" value={forgotForm.newPass2} onChange={e=>setForgotForm(p=>({...p,newPass2:e.target.value,err:''}))} onKeyDown={e=>e.key==='Enter'&&doForgotStep2()} placeholder="••••••••" />
+            </div>
+            {forgotForm.err && <div style={{fontSize:12.5,color:'#C2473D',fontWeight:600}}>{forgotForm.err}</div>}
+            <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',height:44}} onClick={doForgotStep2}>Guardar contraseña</button>
+            <button onClick={salirDelEnlace} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:12,padding:0,textDecoration:'underline'}}>Volver al inicio de sesión</button>
+          </div>
+        )}
+        {loginView === 'email' && (
+          <div style={{display:'flex',flexDirection:'column',gap:14,textAlign:'center'}}>
+            <div style={{fontSize:15,color:'#fff',fontWeight:700}}>Confirmá tu correo</div>
+            <div style={{fontSize:13,color:'#8a8a82',lineHeight:1.5}}>Es el último paso para activar tu cuenta.</div>
+            {forgotForm.err && <div style={{fontSize:12.5,color:'#C2473D',fontWeight:600}}>{forgotForm.err}</div>}
+            <button className="btn btn-yellow" style={{width:'100%',justifyContent:'center',height:44}} onClick={doConfirmarCorreo}>Confirmar mi correo</button>
+            <button onClick={salirDelEnlace} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:12,padding:0,textDecoration:'underline'}}>Volver al inicio de sesión</button>
+          </div>
+        )}
         {loginView === 'forgot' && (
           <div style={{display:'flex',flexDirection:'column',gap:14}}>
             {forgotForm.step === 1 && (<>
@@ -3109,7 +3153,7 @@ tfoot td{padding:9px 12px;font-weight:700}
               <div style={{textAlign:'center',padding:'16px 0'}}>
                 <div style={{fontSize:28,marginBottom:8}}>📬</div>
                 <div style={{fontSize:15,color:'#ccc',fontWeight:600,marginBottom:8}}>Revisá tu correo</div>
-                <div style={{fontSize:13,color:'#8a8a82',lineHeight:1.5}}>Te enviamos un link de recuperación a <b style={{color:'#ddd'}}>{forgotForm.email}</b>.<br/>Hacé click en el link del email para ingresar.</div>
+                <div style={{fontSize:13,color:'#8a8a82',lineHeight:1.5}}>Si hay una cuenta con ese correo, te llega un enlace a <b style={{color:'#ddd'}}>{forgotForm.email}</b>.<br/>Abrilo y elegí tu contraseña nueva. Revisá también el correo no deseado.</div>
               </div>
             )}
             <button onClick={()=>setLoginView('login')} style={{background:'none',border:'none',color:'#8a8a82',cursor:'pointer',fontSize:12,padding:0,textDecoration:'underline'}}>Volver al inicio de sesión</button>

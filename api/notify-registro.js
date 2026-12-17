@@ -1,34 +1,22 @@
-import nodemailer from 'nodemailer'
+import { quienLlama, limpio, enviar } from '../lib/correo.js'
 
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*')
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS')
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
-  if (req.method === 'OPTIONS') return res.status(200).end()
-
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' })
   }
 
-  const { displayName, email, telefono, cargo, categoria, division } = req.body
+  // Lo llama la app en el primer ingreso; los datos salen de la lista de usuarios
+  const llama = await quienLlama(req)
+  if (!llama) return res.status(401).json({ error: 'Iniciá sesión' })
+
+  const [displayName, email, telefono, cargo, categoria, division] =
+    ['displayName', 'email', 'telefono', 'cargo', 'categoria', 'division'].map(k => limpio(llama.yo[k]))
 
   if (!displayName || !email) {
     return res.status(400).json({ error: 'Faltan datos' })
   }
 
   try {
-    const transporter = nodemailer.createTransport({
-      host: 'smtp.office365.com',
-      port: 587,
-      secure: false,
-      requireTLS: true,
-      auth: {
-        user: process.env.SMTP_USER,
-        pass: process.env.SMTP_PASS,
-      },
-      tls: { rejectUnauthorized: false }
-    })
-
     const sectorLine = categoria ? `<tr><td style="color:#888;padding:4px 8px 4px 0">Sector</td><td style="padding:4px 0">${categoria}${division ? ` / ${division}` : ''}</td></tr>` : ''
 
     const html = `
@@ -60,8 +48,7 @@ export default async function handler(req, res) {
       </div>
     `
 
-    await transporter.sendMail({
-      from: '"Indumentaria Peñarol" <edominguez@capenarol.com.uy>',
+    await enviar({
       to: 'edominguez@capenarol.com.uy',
       subject: `Nuevo usuario registrado: ${displayName}`,
       text: `Nuevo usuario registrado:\n\nNombre: ${displayName}\nEmail: ${email}\nTeléfono: ${telefono || '—'}\nCargo: ${cargo || '—'}${categoria ? `\nSector: ${categoria}${division ? ` / ${division}` : ''}` : ''}\n\nEl usuario ya puede ingresar al sistema.\n\nhttps://indumentaria-cap.vercel.app`,
@@ -72,6 +59,6 @@ export default async function handler(req, res) {
 
   } catch (err) {
     console.error('Error enviando notificación de registro:', err.message)
-    res.status(500).json({ error: err.message })
+    res.status(500).json({ error: 'No se pudo enviar el mail' })
   }
 }

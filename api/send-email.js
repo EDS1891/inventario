@@ -1,34 +1,26 @@
-import nodemailer from 'nodemailer'
+import { quienLlama, correoDeUsuario, limpio, limpiarLineas, enviar } from '../lib/correo.js'
+
+const ROLES = ['admin', 'admin-palacio', 'receptor_reposiciones']
 
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*')
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS')
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
-  if (req.method === 'OPTIONS') return res.status(200).end()
-
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' })
   }
 
-  const { to, displayName, lines, delId } = req.body
+  const llama = await quienLlama(req)
+  if (!llama) return res.status(401).json({ error: 'Iniciá sesión' })
+  if (!ROLES.includes(llama.yo.role)) return res.status(403).json({ error: 'Sin permiso' })
 
-  if (!to || !lines?.length) {
+  const to = correoDeUsuario(llama.usuarios, req.body?.to)
+  const displayName = limpio(req.body?.displayName)
+  const delId = limpio(req.body?.delId, 20)
+  const lines = limpiarLineas(req.body?.lines)
+
+  if (!to || !lines.length) {
     return res.status(400).json({ error: 'Faltan datos' })
   }
 
   try {
-    const transporter = nodemailer.createTransport({
-      host: 'smtp.office365.com',
-      port: 587,
-      secure: false,
-      requireTLS: true,
-      auth: {
-        user: process.env.SMTP_USER,
-        pass: process.env.SMTP_PASS,
-      },
-      tls: { rejectUnauthorized: false }
-    })
-
     const linesList = lines
       .map(l => `• ${l.name} – Talle ${l.talle} (x${l.qty})`)
       .join('\n')
@@ -66,8 +58,7 @@ export default async function handler(req, res) {
       </div>
     `
 
-    await transporter.sendMail({
-      from: '"Indumentaria Peñarol" <edominguez@capenarol.com.uy>',
+    await enviar({
       to,
       subject: `Entrega #${delId} pendiente de confirmación – Depósito Peñarol`,
       text: `Hola ${displayName},\n\nTenés una entrega de indumentaria pendiente de confirmación.\n\nDetalle:\n${linesList}\n\nIngresá a https://indumentaria-cap.vercel.app para aceptar o rechazar la entrega.\n\nDepósito Peñarol`,
@@ -78,6 +69,6 @@ export default async function handler(req, res) {
 
   } catch (err) {
     console.error('Error enviando email:', err.message)
-    res.status(500).json({ error: err.message })
+    res.status(500).json({ error: 'No se pudo enviar el mail' })
   }
 }
